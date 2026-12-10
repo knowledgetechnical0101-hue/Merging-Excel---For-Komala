@@ -20,19 +20,53 @@ uploaded_files = st.file_uploader(
     accept_multiple_files=True
 )
 
+
 # ---------------------------------------------------------
-# EXTRACT TEXT FROM PDF
+# EXTRACT TEXT FROM PDF (robust version)
 # ---------------------------------------------------------
 
 def extract_text_from_pdf(pdf_file):
     full_text = ""
 
-    with pdfplumber.open(pdf_file) as pdf:
-        for page in pdf.pages:
-            text = page.extract_text()
+    # Always read fresh bytes (the pointer may have moved on Streamlit reruns)
+    pdf_file.seek(0)
+    pdf_bytes = pdf_file.read()
 
-            if text:
-                full_text += text + "\n"
+    if not pdf_bytes:
+        raise ValueError(f"'{pdf_file.name}' is empty.")
+
+    if not pdf_bytes.lstrip().startswith(b"%PDF"):
+        raise ValueError(f"'{pdf_file.name}' is not a valid PDF file.")
+
+    try:
+        with pdfplumber.open(BytesIO(pdf_bytes)) as pdf:
+            for page in pdf.pages:
+                text = page.extract_text()
+                if text:
+                    full_text += text + "\n"
+
+    except Exception as e:
+        # Fallback to PyMuPDF if pdfplumber / pdfminer fails
+        try:
+            import fitz  # PyMuPDF
+
+            full_text = ""
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+
+            if doc.needs_pass:
+                doc.close()
+                raise ValueError("PDF is password-protected.")
+
+            for page in doc:
+                full_text += page.get_text() + "\n"
+            doc.close()
+
+        except Exception as e2:
+            raise ValueError(
+                f"Could not read '{pdf_file.name}'. "
+                f"pdfplumber error: {repr(e.__cause__ or e)} | "
+                f"fallback error: {repr(e2)}"
+            )
 
     return full_text
 
@@ -81,8 +115,6 @@ def extract_invoice_details(text):
 
     extracted_rows = []
 
-    current_material = {}
-
     for i, line in enumerate(lines):
 
         # -------------------------------------------------
@@ -118,7 +150,7 @@ def extract_invoice_details(text):
 
             rate_match = re.search(
                 r'BASIC DESTINATION PRICE\s+\d+\.\d+\s+KL\s+([\d,]+\.\d+)',
-                "\n".join(lines[i:i+5])
+                "\n".join(lines[i:i + 5])
             )
 
             current_material["Rate"] = (
@@ -132,7 +164,7 @@ def extract_invoice_details(text):
 
             lst_match = re.search(
                 r'ZLST\s+Local sales tax\s+([\d\.]+)\s+\%',
-                "\n".join(lines[i:i+8])
+                "\n".join(lines[i:i + 8])
             )
 
             current_material["Local Sales Tax %"] = (
@@ -146,7 +178,7 @@ def extract_invoice_details(text):
 
             lst_value_match = re.search(
                 r'ZLST\s+Local sales tax\s+[\d\.]+\s+\%\s+([\d,]+\.\d+)',
-                "\n".join(lines[i:i+8])
+                "\n".join(lines[i:i + 8])
             )
 
             current_material["Local Sales Tax Value"] = (
@@ -160,7 +192,7 @@ def extract_invoice_details(text):
 
             total_material_match = re.search(
                 r'Total for material\s+([\d,]+\.\d+)',
-                "\n".join(lines[i:i+10])
+                "\n".join(lines[i:i + 10])
             )
 
             current_material["Total Value"] = (
@@ -187,11 +219,16 @@ def create_excel(df):
     ws = wb.active
     ws.title = "SAP Invoice Report"
 
+    num_cols = len(df.columns)
+
     # -----------------------------------------------------
     # TITLE
     # -----------------------------------------------------
 
-    ws.merge_cells("A1:L1")
+    ws.merge_cells(
+        start_row=1, start_column=1,
+        end_row=1, end_column=num_cols
+    )
 
     title_cell = ws["A1"]
 
@@ -213,9 +250,13 @@ def create_excel(df):
         vertical="center"
     )
 
+    ws.row_dimensions[1].height = 28
+
     # -----------------------------------------------------
     # ADD DATAFRAME
     # -----------------------------------------------------
+
+    thin = Side(border_style="thin", color="000000")
 
     for row_idx, row in enumerate(
         dataframe_to_rows(df, index=False, header=True),
@@ -233,10 +274,7 @@ def create_excel(df):
             # HEADER STYLE
             if row_idx == 3:
 
-                cell.font = Font(
-                    bold=True,
-                    color="FFFFFF"
-                )
+                cell.font = Font(bold=True, color="FFFFFF")
 
                 cell.fill = PatternFill(
                     "solid",
@@ -256,11 +294,6 @@ def create_excel(df):
                 )
 
             # BORDERS
-            thin = Side(
-                border_style="thin",
-                color="000000"
-            )
-
             cell.border = Border(
                 left=thin,
                 right=thin,
@@ -269,26 +302,20 @@ def create_excel(df):
             )
 
     # -----------------------------------------------------
-    # AUTO WIDTH
+    # AUTO WIDTH (skip merged title row)
     # -----------------------------------------------------
 
-    for col_idx, column_cells in enumerate(ws.columns, start=1):
+    for col_idx in range(1, num_cols + 1):
 
         max_length = 0
-
         column = get_column_letter(col_idx)
 
-        for cell in column_cells:
+        for row_idx in range(3, ws.max_row + 1):
+            value = ws.cell(row=row_idx, column=col_idx).value
+            if value is not None:
+                max_length = max(max_length, len(str(value)))
 
-            try:
-                if len(str(cell.value)) > max_length:
-                    max_length = len(str(cell.value))
-            except:
-                pass
-
-        adjusted_width = max_length + 5
-
-        ws.column_dimensions[column].width = adjusted_width
+        ws.column_dimensions[column].width = max_length + 5
 
     # -----------------------------------------------------
     # SAVE EXCEL
@@ -315,12 +342,27 @@ if uploaded_files:
 
         for uploaded_file in uploaded_files:
 
-            text = extract_text_from_pdf(uploaded_file)
+            try:
+                text = extract_text_from_pdf(uploaded_file)
 
-            extracted_data = extract_invoice_details(text)
+                if not text.strip():
+                    st.warning(
+                        f"⚠️ No text found in {uploaded_file.name} "
+                        f"(scanned image? it would need real OCR)."
+                    )
+                    continue
 
-            if extracted_data:
-                all_invoice_data.extend(extracted_data)
+                extracted_data = extract_invoice_details(text)
+
+                if extracted_data:
+                    all_invoice_data.extend(extracted_data)
+                else:
+                    st.warning(
+                        f"⚠️ No material lines matched in {uploaded_file.name}."
+                    )
+
+            except Exception as e:
+                st.error(f"❌ {uploaded_file.name}: {e}")
 
     if all_invoice_data:
 
